@@ -350,26 +350,97 @@ jobs:
         id: run_engine
 
         env:
-
           SEND_NOTIFICATIONS: ${{ github.event_name == 'schedule' || inputs.send_notifications }}
 
         shell: bash
 
         run: |
+          set +e
 
           if [ "$SEND_NOTIFICATIONS" = "true" ]; then
 
             echo "Running CareerPilot with Gmail notifications"
 
-            python scheduler.py --send
+            python scheduler.py --send > logs/cloud-private.log 2>&1
 
           else
 
             echo "Running CareerPilot in dry-run mode"
 
-            python scheduler.py
+            python scheduler.py > logs/cloud-private.log 2>&1
 
           fi
+
+          status=$?
+          set -e
+
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          def read_report(filename):
+
+              try:
+
+                  data = json.loads(
+                      Path(filename).read_text(
+                          encoding="utf-8"
+                      )
+                  )
+
+                  return data if isinstance(data, dict) else {}
+
+              except (OSError, ValueError, TypeError):
+
+                  return {}
+
+          report = read_report(
+              "data/orchestration_report.json"
+          )
+
+          notifications = read_report(
+              "data/notification_report.json"
+          )
+
+          for key, label in (
+              ("completed_agents", "Completed stages"),
+              ("failed_agents", "Failed stages")
+          ):
+
+              value = report.get(key)
+
+              if isinstance(value, list):
+                  print(label + ":", len(value))
+
+          for key, label in (
+              ("selected_jobs", "Verified jobs selected"),
+              ("job_notifications_sent", "Verified job notifications"),
+              ("manual_review_notifications_sent", "Manual review jobs notified")
+          ):
+
+              value = notifications.get(key)
+
+              if type(value) is int and value >= 0:
+                  print(label + ":", value)
+
+          value = notifications.get(
+              "profile_notification_sent"
+          )
+
+          if type(value) is bool:
+              print("Profile notification sent:", value)
+
+          PY
+
+          if [ "$status" -ne 0 ]; then
+
+            echo "CareerPilot workflow failed. Check locally for details."
+
+            exit "$status"
+
+          fi
+
+          echo "CareerPilot workflow completed successfully"
 
       # =====================================
       # ENCRYPT STATE BEFORE STORAGE
