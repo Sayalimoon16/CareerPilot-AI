@@ -11,6 +11,12 @@ on:
         type: boolean
         default: false
 
+      refresh_profile:
+        description: "Run permitted Naukri resume refresh"
+        required: true
+        type: boolean
+        default: false
+
       allow_empty_state:
         description: "Allow new database if old cache is missing"
         required: true
@@ -294,6 +300,43 @@ jobs:
       # =====================================
       # RESTORE PRIVATE NAUKRI PROFILE
       # =====================================
+
+      # NAUKRI RESUME REFRESH
+
+      - name: Naukri Resume Refresh
+        if: ${{ vars.NAUKRI_AUTOMATION_ALLOWED == 'true' && (github.event_name == 'schedule' || inputs.refresh_profile) }}
+        continue-on-error: true
+        timeout-minutes: 12
+
+        env:
+          NAUKRI_EMAIL: ${{ secrets.NAUKRI_EMAIL }}
+          NAUKRI_PASSWORD: ${{ secrets.NAUKRI_PASSWORD }}
+          NAUKRI_AUTOMATION_ALLOWED: "true"
+
+        shell: bash
+
+        run: |
+          set -e
+
+          python -m pip install playwright
+
+          python -m playwright install --with-deps chromium
+
+          trap 'rm -f logs/naukri-refresh-private.log' EXIT
+
+          if python resume_updater.py --upload --headless > logs/naukri-refresh-private.log 2>&1; then
+
+            echo "Resume upload verified"
+            echo "Naukri refresh: Upload verified" >> "$GITHUB_STEP_SUMMARY"
+
+          else
+
+            echo "Resume refresh not confirmed"
+            echo "Naukri refresh: Manual review required" >> "$GITHUB_STEP_SUMMARY"
+
+            exit 1
+
+          fi
 
       - name: Restore private Naukri profile
 
