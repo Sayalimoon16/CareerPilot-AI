@@ -1068,6 +1068,622 @@ class NotificationPipeline:
         return report
 
 
+
+
+# ==========================================
+# NOTIFICATION PIPELINE V2
+# ==========================================
+
+from datetime import timedelta
+from zoneinfo import ZoneInfo
+
+
+class NotificationPipelineV2(NotificationPipeline):
+
+    MAX_MANUAL_JOBS = 5
+    MANUAL_LOOKBACK_DAYS = 7
+
+    REVIEW_STATUSES = {
+        "Active evidence",
+        "Listing found",
+        "Manual review",
+        "Access restricted",
+        "Unsupported link",
+        "Not verified"
+    }
+
+    OFFICIAL_ATS_DOMAINS = {
+        "jobs.lever.co",
+        "boards.greenhouse.io",
+        "job-boards.greenhouse.io",
+        "jobs.ashbyhq.com"
+    }
+
+    COMPANY_DOMAINS = {
+        "jobs.gartner.com",
+        "soothsayeranalytics.com",
+        "www.soothsayeranalytics.com"
+    }
+
+    def parse_date(self, value):
+
+        if not value:
+            return None
+
+        try:
+            date = datetime.fromisoformat(
+                str(value).replace("Z", "+00:00")
+            )
+
+            if date.tzinfo is None:
+                date = date.replace(tzinfo=timezone.utc)
+
+            return date.astimezone(timezone.utc)
+
+        except (TypeError, ValueError):
+            return None
+
+    def recent_date(self, value, hours):
+
+        date = self.parse_date(value)
+
+        if date is None:
+            return False
+
+        age = datetime.now(timezone.utc) - date
+
+        return timedelta(0) <= age <= timedelta(hours=hours)
+
+    def safe_url(self, link):
+
+        if not isinstance(link, str):
+            return None
+
+        if any(ord(char) <= 32 for char in link):
+            return None
+
+        try:
+            parsed = urlsplit(link)
+
+            if (
+                parsed.scheme != "https"
+                or not parsed.hostname
+                or parsed.username is not None
+                or parsed.password is not None
+                or parsed.port not in (None, 443)
+            ):
+                return None
+
+            return parsed
+
+        except (ValueError, TypeError):
+            return None
+
+    # ======================================
+    # APPLICATION LINK VALIDATION
+    # ======================================
+
+    def valid_apply_link(self, link):
+
+        if super().valid_apply_link(link):
+            return True
+
+        parsed = self.safe_url(link)
+
+        if parsed is None:
+            return False
+
+        domain = parsed.hostname
+        path = parsed.path
+
+        if domain == "in.linkedin.com":
+            return bool(
+                re.search(
+                    r"/jobs/view/(?:[^/]*-)?[0-9]+/?$",
+                    path
+                )
+            )
+
+        if domain in self.OFFICIAL_ATS_DOMAINS:
+            return len(path.strip("/").split("/")) >= 2
+
+        if domain == "jobs.gartner.com":
+            return path.startswith("/jobs/job/")
+
+        if domain in {
+            "soothsayeranalytics.com",
+            "www.soothsayeranalytics.com"
+        }:
+            return path.startswith("/careers/") and bool(
+                path.removeprefix("/careers/").strip("/")
+            )
+
+        return False
+
+    def valid_review_link(self, link):
+
+        if self.valid_apply_link(link):
+            return True
+
+        parsed = self.safe_url(link)
+
+        if parsed is None:
+            return False
+
+        if parsed.hostname in {
+            "jooble.org",
+            "in.jooble.org",
+            "www.jooble.org"
+        }:
+            return parsed.path.startswith(
+                ("/desc/", "/jdp/")
+            )
+
+        return False
+
+    # ======================================
+    # VERIFIED FRESHER JOB FILTER
+    # ======================================
+
+    def check_fresher_eligibility(self, job):
+
+        return (
+            super().check_fresher_eligibility(job)
+
+            and job.get("freshness_eligible") is True
+
+            and job.get("experience_source") == "Job posting"
+
+            and self.recent_date(
+                job.get("job_posting_date"),
+                24
+            )
+        )
+
+    def check_verification(self, job):
+
+        if job.get("verification_status") != "Active evidence":
+            return False
+
+        if not self.recent_date(
+            job.get("verification_checked_at"), 24
+        ):
+            return False
+
+        expiry = job.get("job_valid_through")
+
+        if expiry:
+            return self.has_valid_expiry(job)
+
+        # Current official ATS listing evidence
+        # can be accepted without an expiry date.
+        parsed = self.safe_url(job.get("apply_link"))
+
+        if parsed is None:
+            return False
+
+        return (
+            parsed.hostname in self.OFFICIAL_ATS_DOMAINS
+
+            and job.get("verification_reason") ==
+            "Matching job ID and title found in current official public board."
+        )
+
+    def select_jobs(self):
+
+        jobs = super().select_jobs()
+
+        self.verified_selected_ids = {
+            job["job_id"] for job in jobs
+        }
+
+        return jobs
+
+    # ======================================
+    # MANUAL REVIEW JOB FILTER
+    # ======================================
+
+    def review_date_allowed(self, job):
+
+        hours = self.MANUAL_LOOKBACK_DAYS * 24
+
+        posting_date = job.get("job_posting_date")
+
+        if posting_date:
+            return self.recent_date(posting_date, hours)
+
+        # Last updated is not a posting date.
+        # Avoid old aggregator records where possible.
+        if job.get("date_type") in {
+            "last_updated", "created_at"
+        }:
+            source_date = self.parse_date(job.get("source_date"))
+
+            if source_date and not self.recent_date(
+                job.get("source_date"), hours
+            ):
+                return False
+
+        for field in ("collected_at", "email_date"):
+            if self.recent_date(job.get(field), hours):
+                return True
+
+        return False
+
+    def select_review_jobs(self):
+
+        pending_ids = {
+            job["job_id"]
+            for job in self.deduplicator.get_pending_jobs()
+            if job.get("job_id")
+        }
+
+        selected = []
+        seen = set()
+
+        for job in self.jobs:
+
+            job_id = job.get("job_id")
+
+            if not job_id or job_id not in pending_ids:
+                continue
+
+            if job_id in seen:
+                continue
+
+            if job_id in self.verified_selected_ids:
+                continue
+
+            if self.already_sent(f"job:{job_id}"):
+                continue
+
+            if self.already_sent(f"review:{job_id}"):
+                continue
+
+            if job.get("role_relevant") is not True:
+                continue
+
+            if job.get("senior_role") is not False:
+                continue
+
+            if job.get("location_status") != "Preferred":
+                continue
+
+            if job.get("rejection_reasons"):
+                continue
+
+            if job.get("fresher_status") == "Rejected":
+                continue
+
+            if job.get("experience_status") == (
+                "Above target experience"
+            ):
+                continue
+
+            if job.get("verification_status") not in (
+                self.REVIEW_STATUSES
+            ):
+                continue
+
+            expiry = job.get("job_valid_through")
+
+            if expiry and not self.has_valid_expiry(job):
+                continue
+
+            # Require at least some entry-level evidence.
+            if not (
+                job.get("entry_level_role") is True
+
+                or job.get("experience_status") ==
+                "Within target range"
+            ):
+                continue
+
+            score = job.get("relevance_score", 0)
+
+            if (
+                isinstance(score, bool)
+                or not isinstance(score, (int, float))
+                or not math.isfinite(score)
+                or not 60 <= score <= 100
+            ):
+                continue
+
+            if not self.valid_review_link(
+                job.get("apply_link")
+            ):
+                continue
+
+            if not self.review_date_allowed(job):
+                continue
+
+            # Do not downgrade otherwise eligible verified
+            # jobs just because the verified email reached
+            # its maximum capacity.
+            if (
+                self.check_fresher_eligibility(job)
+
+                and self.check_verification(job)
+
+                and self.valid_apply_link(job.get("apply_link"))
+
+                and job.get("recommendation") in
+                ALLOWED_RECOMMENDATIONS
+            ):
+                continue
+
+            seen.add(job_id)
+            selected.append(job)
+
+        selected.sort(
+            key=lambda job: (
+                job.get("verification_status") ==
+                "Active evidence",
+
+                job.get("experience_status") ==
+                "Within target range",
+
+                self.recent_date(
+                    job.get("job_posting_date"), 24
+                ),
+
+                job.get("relevance_score", 0)
+            ),
+            reverse=True
+        )
+
+        return selected[:self.MAX_MANUAL_JOBS]
+
+    # ======================================
+    # MANUAL REVIEW EMAIL
+    # ======================================
+
+    def build_review_email(self, jobs):
+
+        lines = [
+            "Hello Sayali,",
+            "",
+            "CareerPilot AI found potential opportunities",
+            "that need manual verification.",
+            "",
+            "IMPORTANT:",
+            "These are not confirmed fresher openings.",
+            "Check the employer, experience requirements,",
+            "posting date and availability before applying.",
+            "Never pay any recruitment or application fee",
+            "without independently verifying its legitimacy.",
+            "",
+            f"Opportunities: {len(jobs)}",
+            ""
+        ]
+
+        for index, job in enumerate(jobs, 1):
+
+            lines.extend([
+                "=" * 50,
+                f"JOB {index} - MANUAL REVIEW",
+                "=" * 50,
+
+                f"Role: {job.get('job_title') or 'Unknown'}",
+
+                f"Company: {job.get('company') or 'Unknown'}",
+
+                f"Location: {job.get('location') or 'Unknown'}",
+
+                f"Source: {job.get('source') or 'Unknown'}",
+
+                f"Experience reported: "
+                f"{job.get('experience') or 'Unknown'}",
+
+                f"Experience status: "
+                f"{job.get('experience_status') or 'Unknown'}",
+
+                f"Experience evidence source: "
+                f"{job.get('experience_source') or 'Unavailable'}",
+
+                f"Posting date: "
+                f"{job.get('job_posting_date') or 'Unknown'}",
+
+                f"Source date: "
+                f"{job.get('source_date') or 'Unavailable'}",
+
+                f"Source date type: "
+                f"{job.get('date_type') or 'Unknown'}",
+
+                f"Relevance score: "
+                f"{job.get('relevance_score', 0)}/100",
+
+                f"Verification: "
+                f"{job.get('verification_status')}",
+
+                f"Reason: "
+                f"{job.get('verification_reason') or 'Review required'}",
+
+                "Listing link (requires manual confirmation):",
+
+                str(job.get("apply_link", "")),
+
+                "",
+                "Relevance score is not an ATS score.",
+                ""
+            ])
+
+        lines.extend([
+            "Regards,",
+            "CareerPilot AI Agent"
+        ])
+
+        return "\n".join(lines)
+
+    # ======================================
+    # DAILY MANUAL REVIEW STATE
+    # ======================================
+
+    def review_digest_id(self):
+
+        today = datetime.now(
+            ZoneInfo("Asia/Kolkata")
+        ).date().isoformat()
+
+        return f"review-digest:{today}"
+
+    def record_review_digest(self, jobs, digest_id):
+
+        sent_at = datetime.now(
+            timezone.utc
+        ).isoformat()
+
+        records = [
+            (
+                f"review:{job['job_id']}",
+                "manual_review",
+                sent_at
+            )
+            for job in jobs
+        ]
+
+        records.append((
+            digest_id,
+            "manual_review_digest",
+            sent_at
+        ))
+
+        with sqlite3.connect(STATE_PATH) as connection:
+
+            connection.executemany(
+                """
+                INSERT OR IGNORE INTO notifications
+                VALUES (?, ?, ?)
+                """,
+                records
+            )
+
+        # Do NOT mark the main job notification as sent.
+        # A later verified alert must remain possible.
+
+    # ======================================
+    # EXECUTE V2 NOTIFICATION PIPELINE
+    # ======================================
+
+    def run(self):
+
+        # Existing verified job alerts and profile
+        # recommendation logic remain unchanged.
+        report = super().run()
+
+        digest_id = self.review_digest_id()
+
+        digest_sent_today = self.already_sent(digest_id)
+
+        review_jobs = (
+            [] if digest_sent_today
+            else self.select_review_jobs()
+        )
+
+        report["manual_review_selected"] = len(review_jobs)
+        report["manual_review_notifications_sent"] = 0
+        report["manual_review_digest_sent"] = False
+
+        print("\n===== MANUAL REVIEW NOTIFICATIONS =====")
+
+        print(
+            f"Daily digest already sent: {digest_sent_today}"
+        )
+
+        print(
+            f"Manual review jobs selected: {len(review_jobs)}"
+        )
+
+        for index, job in enumerate(review_jobs, 1):
+
+            print(
+                f"{index}. {job.get('job_title')} | "
+                f"{job.get('company')} | "
+                f"{job.get('location')}"
+            )
+
+        if review_jobs:
+
+            body = self.build_review_email(review_jobs)
+
+            if not self.send:
+
+                print(
+                    "Dry run: Manual review email was not sent."
+                )
+
+            else:
+
+                try:
+
+                    success = self.notifier.send_email(
+                        subject=(
+                            "CareerPilot AI | "
+                            f"{len(review_jobs)} Jobs to Review"
+                        ),
+                        body=body
+                    )
+
+                    if success:
+
+                        self.record_review_digest(
+                            review_jobs,
+                            digest_id
+                        )
+
+                        report[
+                            "manual_review_notifications_sent"
+                        ] = len(review_jobs)
+
+                        report[
+                            "manual_review_digest_sent"
+                        ] = True
+
+                        print(
+                            "Manual review digest sent successfully."
+                        )
+
+                    else:
+
+                        report["errors"].append(
+                            "Manual review email delivery failed."
+                        )
+
+                except Exception as error:
+
+                    report["errors"].append(
+                        f"Manual review error: "
+                        f"{type(error).__name__}"
+                    )
+
+        else:
+
+            print("No new manual review notifications.")
+
+        self.save_report(report)
+
+        print("\n===== V2 FINAL NOTIFICATION SUMMARY =====")
+
+        print(
+            "Verified job notifications sent:",
+            report["job_notifications_sent"]
+        )
+
+        print(
+            "Manual review notifications sent:",
+            report["manual_review_notifications_sent"]
+        )
+
+        print(
+            "Profile notification sent:",
+            report["profile_notification_sent"]
+        )
+
+        print("Errors:", len(report["errors"]))
+
+        return report
+
+
 # ==========================================
 # MAIN EXECUTION
 # ==========================================
@@ -1088,7 +1704,7 @@ def main():
         "\n===== CAREERPILOT NOTIFICATION PIPELINE ====="
     )
 
-    pipeline = NotificationPipeline(
+    pipeline = NotificationPipelineV2(
         send=args.send
     )
 
