@@ -50,6 +50,26 @@ jobs:
       - name: Create required directories
         run: mkdir -p data logs resume
 
+      # =====================================
+      # RESTORE DATABASE AND CACHE
+      # =====================================
+
+      - name: Restore CareerPilot state
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            data/jobs.db
+            data/notification_state.db
+            data/resume_profile.json
+            data/extracted_jobs.json
+          key: careerpilot-state-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            careerpilot-state-v1-
+
+      # =====================================
+      # RESTORE PRIVATE RESUME
+      # =====================================
+
       - name: Restore private resume
         env:
           RESUME_PART1: ${{ secrets.RESUME_BASE64_PART1 }}
@@ -81,6 +101,10 @@ jobs:
           print("Resume size:", path.stat().st_size)
           PY
 
+      # =====================================
+      # RESTORE PRIVATE NAUKRI PROFILE
+      # =====================================
+
       - name: Restore private Naukri profile
         env:
           NAUKRI_PROFILE_JSON: ${{ secrets.NAUKRI_PROFILE_JSON }}
@@ -110,5 +134,24 @@ jobs:
           print("Naukri profile restored successfully")
           PY
 
+      # =====================================
+      # EXECUTE CAREERPILOT AI
+      # =====================================
+
       - name: Run CareerPilot AI
         run: python scheduler.py
+
+      # =====================================
+      # SAVE DATABASE AND CACHE
+      # =====================================
+
+      - name: Save CareerPilot state
+        if: success()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            data/jobs.db
+            data/notification_state.db
+            data/resume_profile.json
+            data/extracted_jobs.json
+          key: careerpilot-state-v1-${{ github.run_id }}-${{ github.run_attempt }}
