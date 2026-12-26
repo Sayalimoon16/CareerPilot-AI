@@ -139,7 +139,7 @@ jobs:
       # =====================================
 
       - name: Run CareerPilot AI
-        run: python scheduler.py
+        run: python scheduler.py --send
 
       # =====================================
       # SAVE DATABASE AND CACHE
