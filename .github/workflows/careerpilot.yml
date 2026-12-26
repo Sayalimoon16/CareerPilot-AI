@@ -1,8 +1,25 @@
-
 name: CareerPilot AI Automation
 
 on:
+
   workflow_dispatch:
+    inputs:
+
+      send_notifications:
+        description: "Send actual Gmail notifications"
+        required: true
+        type: boolean
+        default: false
+
+      allow_empty_state:
+        description: "Allow new database if old cache is missing"
+        required: true
+        type: boolean
+        default: false
+
+  schedule:
+    # 8:17 AM IST and 6:17 PM IST
+    - cron: "47 2,12 * * *"
 
 permissions:
   contents: read
@@ -12,15 +29,24 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+
   careerpilot:
+
+    if: github.ref == 'refs/heads/main'
+
     runs-on: ubuntu-latest
+
     timeout-minutes: 100
 
     env:
+
       PYTHONUTF8: "1"
       PYTHONUNBUFFERED: "1"
 
       GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+
+      JSEARCH_API_KEY: ${{ secrets.JSEARCH_API_KEY }}
+      JOOBLE_API_KEY: ${{ secrets.JOOBLE_API_KEY }}
 
       JOB_SOURCE_EMAIL: ${{ secrets.JOB_SOURCE_EMAIL }}
       JOB_SOURCE_APP_PASSWORD: ${{ secrets.JOB_SOURCE_APP_PASSWORD }}
@@ -31,9 +57,22 @@ jobs:
 
       JOB_ALERT_LOOKBACK_HOURS: "24"
 
+      ENABLE_ASHBY: "false"
+
     steps:
+
+      # =====================================
+      # CHECKOUT
+      # =====================================
+
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # =====================================
+      # PYTHON SETUP
+      # =====================================
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -45,16 +84,74 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
+          python -m pip install cryptography
           python -m pip check
 
       - name: Create required directories
-        run: mkdir -p data logs resume
+        run: mkdir -p data logs resume .careerpilot
 
       # =====================================
-      # RESTORE DATABASE AND CACHE
+      # VALIDATE API CONFIGURATION
       # =====================================
 
-      - name: Restore CareerPilot state
+      - name: Validate required secrets
+        env:
+          STATE_ENCRYPTION_KEY: ${{ secrets.STATE_ENCRYPTION_KEY }}
+        run: |
+          python - <<'PY'
+          import os
+          from cryptography.fernet import Fernet
+
+          required = [
+
+              "GROQ_API_KEY",
+              "JSEARCH_API_KEY",
+              "JOOBLE_API_KEY",
+              "JOB_SOURCE_EMAIL",
+              "JOB_SOURCE_APP_PASSWORD",
+              "GMAIL_EMAIL",
+              "GMAIL_APP_PASSWORD",
+              "GMAIL_RECEIVER",
+              "STATE_ENCRYPTION_KEY"
+
+          ]
+
+          missing = [
+              name for name in required
+              if not os.environ.get(name)
+          ]
+
+          if missing:
+              raise RuntimeError(
+                  "Missing secrets: " + ", ".join(missing)
+              )
+
+          Fernet(
+              os.environ["STATE_ENCRYPTION_KEY"].encode()
+          )
+
+          print("All required secrets configured")
+          PY
+
+      # =====================================
+      # RESTORE ENCRYPTED STATE
+      # =====================================
+
+      - name: Restore encrypted CareerPilot state
+        id: restore_state
+        uses: actions/cache/restore@v4
+        with:
+          path: .careerpilot/state.enc
+          key: careerpilot-state-v2-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            careerpilot-state-v2-
+
+      # =====================================
+      # MIGRATE EXISTING STATE
+      # =====================================
+
+      - name: Restore legacy state for migration
+        if: github.event_name == 'workflow_dispatch' && steps.restore_state.outputs.cache-matched-key == ''
         uses: actions/cache/restore@v4
         with:
           path: |
@@ -67,23 +164,113 @@ jobs:
             careerpilot-state-v1-
 
       # =====================================
+      # DECRYPT DATABASE AND CACHE
+      # =====================================
+
+      - name: Prepare CareerPilot state
+        id: prepare_state
+        env:
+          STATE_ENCRYPTION_KEY: ${{ secrets.STATE_ENCRYPTION_KEY }}
+          EVENT_NAME: ${{ github.event_name }}
+          ALLOW_EMPTY_STATE: ${{ inputs.allow_empty_state }}
+        run: |
+          python - <<'PY'
+          import os
+          import io
+          import zipfile
+
+          from pathlib import Path
+          from cryptography.fernet import Fernet
+
+          allowed = {
+
+              "jobs.db",
+              "notification_state.db",
+              "resume_profile.json",
+              "extracted_jobs.json",
+              "jsearch_usage.json"
+
+          }
+
+          state = Path(".careerpilot/state.enc")
+          data_dir = Path("data")
+
+          if state.exists():
+
+              cipher = Fernet(
+                  os.environ["STATE_ENCRYPTION_KEY"].encode()
+              )
+
+              content = cipher.decrypt(
+                  state.read_bytes()
+              )
+
+              with zipfile.ZipFile(io.BytesIO(content)) as archive:
+
+                  for name in archive.namelist():
+
+                      if name not in allowed:
+                          raise ValueError("Unexpected state file")
+
+                      (data_dir / name).write_bytes(
+                          archive.read(name)
+                      )
+
+              print("Encrypted state restored successfully")
+
+          elif os.environ["EVENT_NAME"] == "schedule":
+
+              raise RuntimeError(
+                  "Encrypted state missing. "
+                  "Run a manual initialization first."
+              )
+
+          elif (
+              (data_dir / "jobs.db").exists()
+              and
+              (data_dir / "notification_state.db").exists()
+          ):
+
+              print("Previous state restored for migration")
+
+          elif os.environ.get(
+              "ALLOW_EMPTY_STATE", ""
+          ).lower() == "true":
+
+              print("Starting with explicitly approved empty state")
+
+          else:
+
+              raise RuntimeError(
+                  "Previous state missing. "
+                  "Review before creating a fresh database."
+              )
+
+          PY
+
+      # =====================================
       # RESTORE PRIVATE RESUME
       # =====================================
 
       - name: Restore private resume
+
         env:
+
           RESUME_PART1: ${{ secrets.RESUME_BASE64_PART1 }}
           RESUME_PART2: ${{ secrets.RESUME_BASE64_PART2 }}
+
         run: |
           python - <<'PY'
           import os
           import base64
+
           from pathlib import Path
 
           part1 = os.environ["RESUME_PART1"]
           part2 = os.environ["RESUME_PART2"]
 
           if not part1 or not part2:
+
               raise ValueError("Resume secret missing")
 
           content = base64.b64decode(
@@ -92,13 +279,16 @@ jobs:
           )
 
           if not content.startswith(b"%PDF-"):
+
               raise ValueError("Invalid PDF file")
 
-          path = Path("resume/Sayali_Moon_Resume.pdf")
+          path = Path(
+              "resume/Sayali_Moon_Resume.pdf"
+          )
+
           path.write_bytes(content)
 
           print("Resume restored successfully")
-          print("Resume size:", path.stat().st_size)
           PY
 
       # =====================================
@@ -106,28 +296,46 @@ jobs:
       # =====================================
 
       - name: Restore private Naukri profile
+
         env:
+
           NAUKRI_PROFILE_JSON: ${{ secrets.NAUKRI_PROFILE_JSON }}
+
         run: |
           python - <<'PY'
           import os
           import json
+
           from pathlib import Path
 
-          raw = os.environ.get("NAUKRI_PROFILE_JSON", "")
+          raw = os.environ.get(
+              "NAUKRI_PROFILE_JSON", ""
+          )
 
           if not raw.strip():
+
               raise ValueError("Naukri profile secret missing")
 
-          profile = json.loads(raw.lstrip("\ufeff"))
+          profile = json.loads(
+              raw.lstrip("\ufeff")
+          )
 
           if not isinstance(profile, dict) or not profile:
+
               raise ValueError("Invalid Naukri profile JSON")
 
-          path = Path("data/current_naukri_profile.json")
+          path = Path(
+              "data/current_naukri_profile.json"
+          )
 
           path.write_text(
-              json.dumps(profile, indent=4, ensure_ascii=False),
+
+              json.dumps(
+                  profile,
+                  indent=4,
+                  ensure_ascii=False
+              ),
+
               encoding="utf-8"
           )
 
@@ -135,23 +343,114 @@ jobs:
           PY
 
       # =====================================
-      # EXECUTE CAREERPILOT AI
+      # RUN COMPLETE 12-AGENT PIPELINE
       # =====================================
 
       - name: Run CareerPilot AI
-        run: python scheduler.py --send
+        id: run_engine
+
+        env:
+
+          SEND_NOTIFICATIONS: ${{ github.event_name == 'schedule' || inputs.send_notifications }}
+
+        shell: bash
+
+        run: |
+
+          if [ "$SEND_NOTIFICATIONS" = "true" ]; then
+
+            echo "Running CareerPilot with Gmail notifications"
+
+            python scheduler.py --send
+
+          else
+
+            echo "Running CareerPilot in dry-run mode"
+
+            python scheduler.py
+
+          fi
 
       # =====================================
-      # SAVE DATABASE AND CACHE
+      # ENCRYPT STATE BEFORE STORAGE
       # =====================================
 
-      - name: Save CareerPilot state
-        if: success()
+      - name: Encrypt CareerPilot state
+        id: encrypt_state
+
+        if: ${{ always() && !cancelled() && steps.prepare_state.outcome == 'success' && steps.run_engine.outcome != 'skipped' }}
+
+        env:
+
+          STATE_ENCRYPTION_KEY: ${{ secrets.STATE_ENCRYPTION_KEY }}
+
+        run: |
+          python - <<'PY'
+          import os
+          import io
+          import zipfile
+
+          from pathlib import Path
+          from cryptography.fernet import Fernet
+
+          files = [
+
+              "jobs.db",
+              "notification_state.db",
+              "resume_profile.json",
+              "extracted_jobs.json",
+              "jsearch_usage.json"
+
+          ]
+
+          buffer = io.BytesIO()
+
+          with zipfile.ZipFile(
+              buffer,
+              "w",
+              compression=zipfile.ZIP_DEFLATED
+          ) as archive:
+
+              for name in files:
+
+                  path = Path("data") / name
+
+                  if path.is_file():
+
+                      archive.write(
+                          path,
+                          arcname=name
+                      )
+
+                      print("State included:", name)
+
+          cipher = Fernet(
+              os.environ["STATE_ENCRYPTION_KEY"].encode()
+          )
+
+          encrypted = cipher.encrypt(
+              buffer.getvalue()
+          )
+
+          Path(".careerpilot/state.enc").write_bytes(
+              encrypted
+          )
+
+          print("CareerPilot state encrypted successfully")
+          PY
+
+      # =====================================
+      # SAVE ENCRYPTED STATE
+      # =====================================
+
+      - name: Save encrypted CareerPilot state
+
+        if: ${{ always() && !cancelled() && steps.encrypt_state.outcome == 'success' }}
+
         uses: actions/cache/save@v4
+
         with:
-          path: |
-            data/jobs.db
-            data/notification_state.db
-            data/resume_profile.json
-            data/extracted_jobs.json
-          key: careerpilot-state-v1-${{ github.run_id }}-${{ github.run_attempt }}
+
+          path: .careerpilot/state.enc
+
+          key: careerpilot-state-v2-${{ github.run_id }}-${{ github.run_attempt }}

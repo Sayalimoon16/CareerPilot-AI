@@ -79,7 +79,9 @@ class CareerPilotOrchestrator:
         state,
         agent_name,
         module_name,
-        arguments=None
+        arguments=None,
+        python_code=None,
+        timeout=AGENT_TIMEOUT
     ):
 
         arguments = arguments or []
@@ -92,13 +94,23 @@ class CareerPilotOrchestrator:
 
         started = time.perf_counter()
 
-        command = [
-            sys.executable,
-            "-u",
-            "-m",
-            module_name,
-            *arguments
-        ]
+        command = [sys.executable, "-u"]
+
+        if python_code is None:
+
+            command += [
+                "-m",
+                module_name,
+                *arguments
+            ]
+
+        else:
+
+            command += [
+                "-c",
+                python_code,
+                *arguments
+            ]
 
         completed_agents = list(
             state["completed_agents"]
@@ -135,7 +147,7 @@ class CareerPilotOrchestrator:
                 command,
                 cwd=str(BASE_DIR),
                 env=environment,
-                timeout=AGENT_TIMEOUT,
+                timeout=timeout,
                 check=False
             )
 
@@ -162,7 +174,7 @@ class CareerPilotOrchestrator:
 
             message = (
                 f"{agent_name} exceeded "
-                f"{AGENT_TIMEOUT} seconds."
+                f"{timeout} seconds."
             )
 
             result["status"] = "Failed"
@@ -253,6 +265,69 @@ class CareerPilotOrchestrator:
     # JOB MATCHING NODE
     # ======================================
 
+
+    # CareerPilot integrated workflow
+
+    def independent_search_node(self, state):
+
+        return self.execute_agent(
+
+            state,
+
+            "Independent Job Search",
+
+            "agents.job_search_agent",
+
+            timeout=1800
+        )
+
+
+    def independent_import_node(self, state):
+
+        return self.execute_agent(
+
+            state,
+
+            "Independent Job Database Import",
+
+            "agents.job_deduplicator",
+
+            python_code=(
+
+                "import json; "
+
+                "from pathlib import Path; "
+
+                "from agents.job_deduplicator "
+                "import JobDeduplicator; "
+
+                "jobs = json.loads("
+                "Path('data/independent_jobs.json')"
+                ".read_text(encoding='utf-8')); "
+
+                "assert isinstance(jobs, list); "
+
+                "d = JobDeduplicator(); "
+
+                "d.process_jobs(jobs); "
+
+                "print(d.get_statistics())"
+            )
+        )
+
+
+    def link_resolver_node(self, state):
+
+        return self.execute_agent(
+
+            state,
+
+            "Employer Link Resolver",
+
+            "agents.job_link_resolver"
+        )
+
+
     def job_matching_node(self, state):
 
         return self.execute_agent(
@@ -270,7 +345,22 @@ class CareerPilotOrchestrator:
         return self.execute_agent(
             state,
             "Job Verification Agent",
-            "agents.job_verifier"
+
+            "agents.job_verifier",
+
+            python_code=(
+
+                "from pathlib import Path; "
+
+                "import agents.job_verifier as verifier; "
+
+                "verifier.INPUT_PATH = "
+                "Path('data/resolved_jobs.json').resolve(); "
+
+                "verifier.main()"
+            ),
+
+            timeout=1800
         )
 
     # ======================================
@@ -405,8 +495,23 @@ class CareerPilotOrchestrator:
                 self.job_collection_node
             ),
             (
+                "independent_search",
+                self.independent_search_node
+            ),
+
+            (
+                "independent_import",
+                self.independent_import_node
+            ),
+
+            (
                 "job_matching",
                 self.job_matching_node
+            ),
+
+            (
+                "link_resolver",
+                self.link_resolver_node
             ),
             (
                 "job_verifier",
@@ -529,7 +634,7 @@ class CareerPilotOrchestrator:
 
         print(
             f"Completed stages: "
-            f"{len(report['completed_agents'])}/9"
+            f"{len(report['completed_agents'])}/12"
         )
 
         print(

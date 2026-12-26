@@ -3,6 +3,8 @@ import argparse
 import json
 import hashlib
 import sqlite3
+import re
+import math
 
 from pathlib import Path
 from datetime import datetime, timezone
@@ -31,9 +33,15 @@ ALLOWED_RECOMMENDATIONS = {
     "Review Required"
 }
 
-EXCLUDED_STATUSES = {
-    "Expired evidence",
-    "Listing unavailable"
+ALLOWED_VERIFICATION_STATUSES = {
+    "Active evidence"
+}
+
+ALLOWED_DOMAINS = {
+    "linkedin.com",
+    "www.linkedin.com",
+    "naukri.com",
+    "www.naukri.com"
 }
 
 
@@ -66,7 +74,6 @@ class NotificationPipeline:
 
         self.notifier = None
 
-        # Correct Gmail import
         if self.send:
 
             from notifications.email_alert import GmailNotifier
@@ -100,7 +107,7 @@ class NotificationPipeline:
         return data
 
     # ======================================
-    # NOTIFICATION STATE
+    # NOTIFICATION STATE DATABASE
     # ======================================
 
     def initialize_database(self):
@@ -114,6 +121,10 @@ class NotificationPipeline:
                     sent_at TEXT NOT NULL
                 )
             """)
+
+    # ======================================
+    # CHECK DUPLICATE NOTIFICATION
+    # ======================================
 
     def already_sent(self, notification_id):
 
@@ -129,6 +140,10 @@ class NotificationPipeline:
             ).fetchone()
 
         return result is not None
+
+    # ======================================
+    # RECORD SENT NOTIFICATION
+    # ======================================
 
     def record_notification(
         self,
@@ -151,38 +166,147 @@ class NotificationPipeline:
             )
 
     # ======================================
-    # SAFE APPLY LINK
+    # VALIDATE APPLICATION LINK
     # ======================================
 
     def valid_apply_link(self, link):
 
+        if not isinstance(link, str):
+
+            return False
+
         try:
 
-            parsed = urlsplit(link or "")
+            parsed = urlsplit(link.strip())
 
-            return (
-                parsed.scheme == "https"
-                and parsed.hostname in {
-                    "linkedin.com",
-                    "www.linkedin.com",
-                    "naukri.com",
-                    "www.naukri.com"
-                }
-                and parsed.username is None
-                and parsed.password is None
-                and parsed.port in (None, 443)
-                and (
-                    parsed.path.startswith("/jobs/view/")
-                    or parsed.path.startswith("/job-listings")
+            if (
+                parsed.scheme != "https"
+                or parsed.hostname not in ALLOWED_DOMAINS
+                or parsed.username is not None
+                or parsed.password is not None
+                or parsed.port not in (None, 443)
+            ):
+
+                return False
+
+            path = parsed.path.lower()
+
+            if parsed.hostname in {
+                "linkedin.com",
+                "www.linkedin.com"
+            }:
+
+                return bool(
+                    re.search(
+                        r"/jobs/view/(?:[^/]*-)?\d+/?$",
+                        path
+                    )
                 )
-            )
 
-        except ValueError:
+            if parsed.hostname in {
+                "naukri.com",
+                "www.naukri.com"
+            }:
+
+                return path.startswith(
+                    "/job-listings-"
+                )
+
+            return False
+
+        except (ValueError, TypeError):
 
             return False
 
     # ======================================
-    # FILTER RELEVANT JOBS
+    # CHECK JOB EXPIRY
+    # ======================================
+
+    def has_valid_expiry(self, job):
+
+        valid_through = job.get(
+            "job_valid_through"
+        )
+
+        if not valid_through:
+
+            return False
+
+        try:
+
+            expiry = datetime.fromisoformat(
+                str(valid_through).replace(
+                    "Z", "+00:00"
+                )
+            )
+
+            if expiry.tzinfo is None:
+
+                expiry = expiry.replace(
+                    tzinfo=timezone.utc
+                )
+
+            return expiry >= datetime.now(
+                timezone.utc
+            )
+
+        except (ValueError, TypeError):
+
+            return False
+
+    # ======================================
+    # CHECK FRESHER ELIGIBILITY
+    # ======================================
+
+    def check_fresher_eligibility(self, job):
+
+        if job.get("fresher_eligible") is not True:
+
+            return False
+
+        if job.get("senior_role") is not False:
+
+            return False
+
+        if job.get("role_relevant") is not True:
+
+            return False
+
+        if (
+            job.get("experience_status")
+            != "Within target range"
+        ):
+
+            return False
+
+        if job.get("location_status") != "Preferred":
+
+            return False
+
+        return True
+
+    # ======================================
+    # CHECK JOB VERIFICATION
+    # ======================================
+
+    def check_verification(self, job):
+
+        status = job.get(
+            "verification_status"
+        )
+
+        if status not in ALLOWED_VERIFICATION_STATUSES:
+
+            return False
+
+        if not self.has_valid_expiry(job):
+
+            return False
+
+        return True
+
+    # ======================================
+    # FILTER RELEVANT FRESHER JOBS
     # ======================================
 
     def select_jobs(self):
@@ -198,50 +322,96 @@ class NotificationPipeline:
         }
 
         selected = []
-
         seen = set()
+
+        filter_summary = {
+            "not_pending": 0,
+            "duplicate": 0,
+            "not_fresher_eligible": 0,
+            "invalid_recommendation": 0,
+            "not_verified": 0,
+            "low_score": 0,
+            "invalid_link": 0,
+            "selected": 0
+        }
 
         for job in self.jobs:
 
             job_id = job.get("job_id")
 
+            # Check pending job
+
             if not job_id or job_id not in pending_ids:
 
-                continue
-
-            if job_id in seen:
+                filter_summary["not_pending"] += 1
 
                 continue
 
-            if self.already_sent(f"job:{job_id}"):
+            # Prevent duplicate notifications
+
+            if (
+                job_id in seen
+                or self.already_sent(f"job:{job_id}")
+            ):
+
+                filter_summary["duplicate"] += 1
 
                 continue
+
+            # Strict fresher filtering
+
+            if not self.check_fresher_eligibility(job):
+
+                filter_summary[
+                    "not_fresher_eligible"
+                ] += 1
+
+                continue
+
+            # Check recommendation
 
             if job.get("recommendation") not in (
                 ALLOWED_RECOMMENDATIONS
             ):
 
+                filter_summary[
+                    "invalid_recommendation"
+                ] += 1
+
                 continue
 
-            if job.get("verification_status") in (
-                EXCLUDED_STATUSES
+            # Check active listing evidence
+
+            if not self.check_verification(job):
+
+                filter_summary["not_verified"] += 1
+
+                continue
+
+            # Check relevance score
+
+            score = job.get(
+                "relevance_score", 0
+            )
+
+            if (
+                isinstance(score, bool)
+                or not isinstance(score, (int, float))
+                or not math.isfinite(score)
+                or not MIN_MATCH_SCORE <= score <= 100
             ):
 
-                continue
-
-            score = job.get("relevance_score", 0)
-
-            if not isinstance(score, (int, float)):
+                filter_summary["low_score"] += 1
 
                 continue
 
-            if score < MIN_MATCH_SCORE:
-
-                continue
+            # Check direct application link
 
             if not self.valid_apply_link(
                 job.get("apply_link")
             ):
+
+                filter_summary["invalid_link"] += 1
 
                 continue
 
@@ -249,20 +419,96 @@ class NotificationPipeline:
 
             seen.add(job_id)
 
+        # Sort best matching jobs first
+
         selected.sort(
             key=lambda job: (
-                job.get("verification_status")
-                == "Active evidence",
+                job.get("recommendation")
+                == "High Priority Candidate",
 
                 job.get("relevance_score", 0)
             ),
             reverse=True
         )
 
-        return selected[:MAX_JOBS_PER_EMAIL]
+        selected = selected[:MAX_JOBS_PER_EMAIL]
+
+        filter_summary["selected"] = len(selected)
+
+        self.filter_summary = filter_summary
+
+        # Display filtering results
+
+        print("\n===== JOB NOTIFICATION FILTER =====")
+
+        print(f"Total loaded jobs: {len(self.jobs)}")
+
+        print(
+            f"Not pending: "
+            f"{filter_summary['not_pending']}"
+        )
+
+        print(
+            f"Duplicate jobs skipped: "
+            f"{filter_summary['duplicate']}"
+        )
+
+        print(
+            f"Fresher eligibility not established: "
+            f"{filter_summary['not_fresher_eligible']}"
+        )
+
+        print(
+            f"Invalid recommendation: "
+            f"{filter_summary['invalid_recommendation']}"
+        )
+
+        print(
+            f"Unverified jobs skipped: "
+            f"{filter_summary['not_verified']}"
+        )
+
+        print(
+            f"Invalid or low match score: "
+            f"{filter_summary['low_score']}"
+        )
+
+        print(
+            f"Invalid application links: "
+            f"{filter_summary['invalid_link']}"
+        )
+
+        print(
+            f"Eligible jobs selected: "
+            f"{filter_summary['selected']}"
+        )
+
+        return selected
 
     # ======================================
-    # JOB EMAIL FORMAT
+    # FORMAT SKILLS
+    # ======================================
+
+    def format_skills(self, skills):
+
+        if not isinstance(skills, list):
+
+            return "Not available"
+
+        values = [
+            str(skill)
+            for skill in skills
+            if skill
+        ]
+
+        return (
+            ", ".join(values)
+            if values
+            else "Not available"
+        )
+
+    # ======================================
+    # BUILD FRESHER JOB EMAIL
     # ======================================
 
     def build_job_email(self, jobs):
@@ -270,71 +516,110 @@ class NotificationPipeline:
         lines = [
             "Hello Sayali,",
             "",
-            "CareerPilot AI has identified relevant jobs.",
+            "CareerPilot AI has identified relevant "
+            "entry-level job opportunities.",
             "",
             f"Total opportunities: {len(jobs)}",
             "",
-            "Important: Relevance score is a local ranking,",
-            "not a verified eligibility or ATS score.",
+            "Target experience: 0-2 years",
             "",
-            "Please confirm job availability and requirements",
-            "before applying.",
+            "Selection criteria:",
+            "- Relevant AI, ML, Data Science or Python role",
+            "- Target experience range",
+            "- Preferred location",
+            "- Active listing evidence",
+            "- Valid application link",
+            "- No duplicate notifications",
+            "",
+            "The relevance score is a local ranking, "
+            "not an ATS score or confirmed eligibility.",
+            "",
+            "Please confirm all requirements before applying.",
             ""
         ]
 
         for index, job in enumerate(jobs, 1):
 
-            status = job.get(
-                "verification_status",
-                "Not verified"
+            skill_score = job.get(
+                "skill_match_score"
             )
 
-            if status == "Active evidence":
+            skill_score_text = (
+                f"{skill_score}%"
+                if skill_score is not None
+                else "Unknown"
+            )
 
-                verification_note = (
-                    "Active listing evidence found. "
-                    "Availability is not guaranteed."
-                )
+            matched_skills = self.format_skills(
+                job.get("matched_skills", [])
+            )
 
-            else:
-
-                verification_note = (
-                    "Job availability is not confirmed."
-                )
+            missing_skills = self.format_skills(
+                job.get("missing_skills", [])
+            )
 
             lines.extend([
-                "=" * 45,
+                "=" * 50,
                 f"JOB {index}",
-                "=" * 45,
+                "=" * 50,
 
-                f"Role: {job.get('job_title', 'Unknown')}",
+                f"Role: "
+                f"{job.get('job_title', 'Unknown')}",
 
-                f"Company: {job.get('company', 'Unknown')}",
+                f"Company: "
+                f"{job.get('company', 'Unknown')}",
 
-                f"Location: {job.get('location', 'Unknown')}",
+                f"Location: "
+                f"{job.get('location', 'Unknown')}",
+
+                f"Experience required: "
+                f"{job.get('experience') or 'Unknown'}",
+
+                f"Experience status: "
+                f"{job.get('experience_status', 'Unknown')}",
+
+                "Target-range filter: Passed",
+
+                f"Employment type: "
+                f"{job.get('employment_type') or 'Not available'}",
+
+                f"Posted date: "
+                f"{job.get('job_posting_date') or 'Not available'}",
+
+                f"Valid through: "
+                f"{job.get('job_valid_through') or 'Not available'}",
 
                 f"Relevance score: "
                 f"{job.get('relevance_score', 0)}/100",
 
+                f"Skill match: {skill_score_text}",
+
                 f"Recommendation: "
                 f"{job.get('recommendation', 'Review')}",
 
-                f"Experience: "
-                f"{job.get('experience_status', 'Unknown')}",
+                f"Matched skills: {matched_skills}",
 
-                f"Verification: {status}",
+                f"Missing skills: {missing_skills}",
 
-                f"Note: {verification_note}",
+                f"Verification: "
+                f"{job.get('verification_status', 'Unknown')}",
 
-                f"Reason: "
+                f"Verification reason: "
                 f"{job.get('verification_reason', '')}",
 
-                f"Apply link: {job.get('apply_link', '')}",
+                f"Checked at: "
+                f"{job.get('verification_checked_at', '')}",
 
+                "",
+                f"Apply link: {job.get('apply_link', '')}",
+                "",
+                "Note: Active listing evidence does not "
+                "guarantee current availability or eligibility.",
                 ""
             ])
 
         lines.extend([
+            "",
             "Regards,",
             "CareerPilot AI Agent"
         ])
@@ -342,7 +627,7 @@ class NotificationPipeline:
         return "\n".join(lines)
 
     # ======================================
-    # PROFILE EMAIL FORMAT
+    # BUILD NAUKRI PROFILE EMAIL
     # ======================================
 
     def build_profile_email(self):
@@ -379,11 +664,23 @@ class NotificationPipeline:
             ""
         ]
 
-        for skill in priority.get(
+        high_priority = priority.get(
             "high_priority", []
-        ):
+        )
 
-            lines.append(f"- {skill}")
+        if high_priority:
+
+            for skill in high_priority:
+
+                lines.append(f"- {skill}")
+
+        else:
+
+            lines.append(
+                "- No new high-priority skill suggestions."
+            )
+
+        # Employment warnings
 
         lines.extend([
             "",
@@ -391,11 +688,23 @@ class NotificationPipeline:
             ""
         ])
 
-        for warning in employment.get(
+        warnings = employment.get(
             "warnings", []
-        ):
+        )
 
-            lines.append(f"- {warning}")
+        if warnings:
+
+            for warning in warnings:
+
+                lines.append(f"- {warning}")
+
+        else:
+
+            lines.append(
+                "- No employment warnings reported."
+            )
+
+        # Preserve important information
 
         lines.extend([
             "",
@@ -407,13 +716,23 @@ class NotificationPipeline:
             "comparisons", []
         ):
 
-            for key, value in item.get(
-                "important_information_to_preserve", {}
-            ).items():
+            information = item.get(
+                "important_information_to_preserve",
+                {}
+            )
+
+            if not isinstance(information, dict):
+
+                continue
+
+            for key, value in information.items():
 
                 lines.append(
-                    f"- {item['field']}: {value}"
+                    f"- {item.get('field', 'Profile')}: "
+                    f"{key}: {value}"
                 )
+
+        # Career recommendations
 
         lines.extend([
             "",
@@ -421,16 +740,30 @@ class NotificationPipeline:
             ""
         ])
 
-        for recommendation in career.get(
+        recommendations = career.get(
             "recommendations", []
-        ):
+        )
 
-            lines.append(f"- {recommendation}")
+        if recommendations:
+
+            for recommendation in recommendations:
+
+                lines.append(
+                    f"- {recommendation}"
+                )
+
+        else:
+
+            lines.append(
+                "- No additional recommendations."
+            )
 
         lines.extend([
             "",
-            "Review all skills and employment details",
+            "Review all skills and employment details "
             "before updating your profile.",
+            "",
+            "Only add skills that you actually possess.",
             "",
             "Regards,",
             "CareerPilot AI Agent"
@@ -456,10 +789,18 @@ class NotificationPipeline:
 
     def save_report(self, report):
 
-        temp_path = OUTPUT_PATH.with_suffix(".tmp")
+        OUTPUT_PATH.parent.mkdir(
+            parents=True,
+            exist_ok=True
+        )
+
+        temp_path = OUTPUT_PATH.with_suffix(
+            ".tmp"
+        )
 
         with temp_path.open(
-            "w", encoding="utf-8"
+            "w",
+            encoding="utf-8"
         ) as file:
 
             json.dump(
@@ -490,6 +831,7 @@ class NotificationPipeline:
         )
 
         report = {
+
             "generated_at":
                 datetime.now(timezone.utc).isoformat(),
 
@@ -506,8 +848,16 @@ class NotificationPipeline:
 
             "profile_notification_sent": False,
 
+            "filter_summary": self.filter_summary,
+
+            "live_naukri_profile_updated": False,
+
+            "automatic_job_application": False,
+
             "errors": []
         }
+
+        print("\n===== NOTIFICATION PIPELINE =====")
 
         print(f"Dry run: {not self.send}")
 
@@ -521,7 +871,7 @@ class NotificationPipeline:
         )
 
         # ==================================
-        # SEND JOB NOTIFICATIONS
+        # SEND FRESHER JOB NOTIFICATIONS
         # ==================================
 
         if jobs:
@@ -530,47 +880,69 @@ class NotificationPipeline:
 
             print("\n===== JOB EMAIL PREVIEW =====")
 
-            print(job_body)
+            print(
+                f"Prepared email for {len(jobs)} "
+                "eligible opportunities."
+            )
 
             if self.send:
 
-                success = self.notifier.send_email(
-                    subject=(
-                        f"CareerPilot AI | "
-                        f"{len(jobs)} Job Opportunities"
-                    ),
-                    body=job_body
-                )
+                try:
 
-                if success:
+                    success = self.notifier.send_email(
+                        subject=(
+                            f"CareerPilot AI | "
+                            f"{len(jobs)} Fresher Job Opportunities"
+                        ),
+                        body=job_body
+                    )
 
-                    for job in jobs:
+                    if success:
 
-                        job_id = job["job_id"]
+                        for job in jobs:
 
-                        self.record_notification(
-                            f"job:{job_id}",
-                            "job"
+                            job_id = job["job_id"]
+
+                            self.record_notification(
+                                f"job:{job_id}",
+                                "job"
+                            )
+
+                            self.deduplicator.mark_notification_sent(
+                                job_id
+                            )
+
+                            report[
+                                "job_notifications_sent"
+                            ] += 1
+
+                        print(
+                            "Fresher job email sent successfully."
                         )
 
-                        self.deduplicator.mark_notification_sent(
-                            job_id
+                    else:
+
+                        report["errors"].append(
+                            "Job email delivery failed."
                         )
 
-                        report[
-                            "job_notifications_sent"
-                        ] += 1
-
-                else:
+                except Exception as error:
 
                     report["errors"].append(
-                        "Job email delivery failed."
+                        f"Job notification error: "
+                        f"{type(error).__name__}"
                     )
+
+            else:
+
+                print(
+                    "Dry run: Job email was not sent."
+                )
 
         else:
 
             print(
-                "\nNo new eligible job notifications."
+                "\nNo new eligible fresher job notifications."
             )
 
         # ==================================
@@ -581,34 +953,55 @@ class NotificationPipeline:
 
             print("\n===== PROFILE EMAIL PREVIEW =====")
 
-            print(profile_body)
+            print(
+                "New profile recommendation email prepared."
+            )
 
             if self.send:
 
-                success = self.notifier.send_email(
-                    subject=(
-                        "CareerPilot AI | "
-                        "Naukri Profile Recommendations"
-                    ),
-                    body=profile_body
-                )
+                try:
 
-                if success:
-
-                    self.record_notification(
-                        profile_id,
-                        "profile"
+                    success = self.notifier.send_email(
+                        subject=(
+                            "CareerPilot AI | "
+                            "Naukri Profile Recommendations"
+                        ),
+                        body=profile_body
                     )
 
-                    report[
-                        "profile_notification_sent"
-                    ] = True
+                    if success:
 
-                else:
+                        self.record_notification(
+                            profile_id,
+                            "profile"
+                        )
+
+                        report[
+                            "profile_notification_sent"
+                        ] = True
+
+                        print(
+                            "Profile recommendation email sent."
+                        )
+
+                    else:
+
+                        report["errors"].append(
+                            "Profile email delivery failed."
+                        )
+
+                except Exception as error:
 
                     report["errors"].append(
-                        "Profile email delivery failed."
+                        f"Profile notification error: "
+                        f"{type(error).__name__}"
                     )
+
+            else:
+
+                print(
+                    "Dry run: Profile email was not sent."
+                )
 
         else:
 
@@ -625,6 +1018,16 @@ class NotificationPipeline:
         print("\n===== NOTIFICATION SUMMARY =====")
 
         print(
+            f"Total loaded jobs: "
+            f"{report['total_loaded_jobs']}"
+        )
+
+        print(
+            f"Eligible jobs selected: "
+            f"{report['selected_jobs']}"
+        )
+
+        print(
             f"Job notifications sent: "
             f"{report['job_notifications_sent']}"
         )
@@ -637,6 +1040,26 @@ class NotificationPipeline:
         print(
             f"Errors: {len(report['errors'])}"
         )
+
+        if report["errors"]:
+
+            print("\n===== ERRORS =====")
+
+            for error in report["errors"]:
+
+                print(f"- {error}")
+
+        print("\n===== SAFETY STATUS =====")
+
+        print("Strict fresher filtering: Enabled")
+
+        print("Active listing evidence required: Enabled")
+
+        print("Duplicate notification prevention: Enabled")
+
+        print("Live Naukri profile update: Disabled")
+
+        print("Automatic job application: Disabled")
 
         print(
             "\nOutput: data/notification_report.json"
