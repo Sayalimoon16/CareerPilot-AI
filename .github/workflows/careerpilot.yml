@@ -1,0 +1,114 @@
+
+name: CareerPilot AI Automation
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: careerpilot-automation
+  cancel-in-progress: false
+
+jobs:
+  careerpilot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+
+    env:
+      PYTHONUTF8: "1"
+      PYTHONUNBUFFERED: "1"
+
+      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+
+      JOB_SOURCE_EMAIL: ${{ secrets.JOB_SOURCE_EMAIL }}
+      JOB_SOURCE_APP_PASSWORD: ${{ secrets.JOB_SOURCE_APP_PASSWORD }}
+
+      GMAIL_EMAIL: ${{ secrets.GMAIL_EMAIL }}
+      GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+      GMAIL_RECEIVER: ${{ secrets.GMAIL_RECEIVER }}
+
+      JOB_ALERT_LOOKBACK_HOURS: "24"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+          python -m pip check
+
+      - name: Create required directories
+        run: mkdir -p data logs resume
+
+      - name: Restore private resume
+        env:
+          RESUME_PART1: ${{ secrets.RESUME_BASE64_PART1 }}
+          RESUME_PART2: ${{ secrets.RESUME_BASE64_PART2 }}
+        run: |
+          python - <<'PY'
+          import os
+          import base64
+          from pathlib import Path
+
+          part1 = os.environ["RESUME_PART1"]
+          part2 = os.environ["RESUME_PART2"]
+
+          if not part1 or not part2:
+              raise ValueError("Resume secret missing")
+
+          content = base64.b64decode(
+              part1 + part2,
+              validate=True
+          )
+
+          if not content.startswith(b"%PDF-"):
+              raise ValueError("Invalid PDF file")
+
+          path = Path("resume/Sayali_Moon_Resume.pdf")
+          path.write_bytes(content)
+
+          print("Resume restored successfully")
+          print("Resume size:", path.stat().st_size)
+          PY
+
+      - name: Restore private Naukri profile
+        env:
+          NAUKRI_PROFILE_JSON: ${{ secrets.NAUKRI_PROFILE_JSON }}
+        run: |
+          python - <<'PY'
+          import os
+          import json
+          from pathlib import Path
+
+          raw = os.environ.get("NAUKRI_PROFILE_JSON", "")
+
+          if not raw.strip():
+              raise ValueError("Naukri profile secret missing")
+
+          profile = json.loads(raw.lstrip("\ufeff"))
+
+          if not isinstance(profile, dict) or not profile:
+              raise ValueError("Invalid Naukri profile JSON")
+
+          path = Path("data/current_naukri_profile.json")
+
+          path.write_text(
+              json.dumps(profile, indent=4, ensure_ascii=False),
+              encoding="utf-8"
+          )
+
+          print("Naukri profile restored successfully")
+          PY
+
+      - name: Run CareerPilot AI
+        run: python scheduler.py

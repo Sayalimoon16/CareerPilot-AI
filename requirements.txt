@@ -1,0 +1,14 @@
+
+playwright
+python-dotenv
+pandas
+schedule
+PyPDF2
+pypdf
+requests
+beautifulsoup4
+pydantic
+langchain
+langchain-core
+langchain-groq
+langgraph

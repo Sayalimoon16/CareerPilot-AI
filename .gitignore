@@ -1,0 +1,66 @@
+﻿
+# =====================================
+# CareerPilot AI - Git Ignore
+# =====================================
+
+# Environment and credentials
+.env
+.env.*
+!.env.example
+credentials.json
+token.json
+secrets.json
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# Private user data
+data/
+resume/
+logs/
+
+# Local databases
+*.db
+*.sqlite
+*.sqlite3
+
+# Debugging files
+debug_*.png
+debug_*.html
+debug_*.txt
+
+# Temporary files
+*.tmp
+*.log
+*.bak
+
+# IDE settings
+.vscode/
+.idea/
+
+# Operating system files
+.DS_Store
+Thumbs.db
+
+# Build files
+build/
+dist/
+*.egg-info/
+
+# Browser sessions
+browser_data/
+playwright/.auth/
+storage_state.json
+
+# Coverage reports
+.coverage
+htmlcov/
